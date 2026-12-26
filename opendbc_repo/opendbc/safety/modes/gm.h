@@ -35,6 +35,7 @@ typedef enum {
 static GmHardware gm_hw = GM_ASCM;
 static bool gm_pcm_cruise = false;
 static bool gm_non_acc = false;
+static bool gm_cam_int_soft_limits = false;
 
 static void gm_rx_hook(const CANPacket_t *msg) {
   const int GM_STANDSTILL_THRSLD = 10;  // 0.311kph
@@ -62,7 +63,7 @@ static void gm_rx_hook(const CANPacket_t *msg) {
       bool set = (button != GM_BTN_SET) && (cruise_button_prev == GM_BTN_SET);
       bool res = (button == GM_BTN_RESUME) && (cruise_button_prev != GM_BTN_RESUME);
       if (set || res) {
-        controls_allowed = true;
+        enter_controls();
       }
 
       // exit controls on cancel press
@@ -119,6 +120,16 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     .type = TorqueDriverLimited,
   };
 
+  const TorqueSteeringLimits GM_CAM_INT_STEERING_LIMITS = {
+    .max_torque = 300,
+    .max_rate_up = 10,
+    .max_rate_down = 15,
+    .driver_torque_allowance = 150,
+    .driver_torque_multiplier = 3,
+    .max_rt_delta = 128,
+    .type = TorqueDriverLimited,
+  };
+
   bool tx = true;
 
   // BRAKE: safety check
@@ -137,7 +148,8 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 
     bool steer_req = GET_BIT(msg, 3U);
 
-    if (steer_torque_cmd_checks(desired_torque, steer_req, GM_STEERING_LIMITS)) {
+    const TorqueSteeringLimits steering_limits = gm_cam_int_soft_limits ? GM_CAM_INT_STEERING_LIMITS : GM_STEERING_LIMITS;
+    if (steer_torque_cmd_checks(desired_torque, steer_req, steering_limits)) {
       tx = false;
     }
   }
@@ -176,6 +188,8 @@ static safety_config gm_init(uint16_t param) {
   const uint16_t GM_PARAM_EV = 4;
   const uint16_t GM_PARAM_HW_CAM_INT = 8;  // Camera integration with radar retention (ASCM interception harness)
   const uint16_t GM_PARAM_HW_CAM_INT_LONG = 16;  // Camera integration with radar retention + OP longitudinal control
+  const uint16_t GM_PARAM_HW_CAM_INT_SOFT = 32;  // ATS collaborative-steering limits
+  gm_cam_int_soft_limits = GET_FLAG(param, GM_PARAM_HW_CAM_INT_SOFT);
 
   // common safety checks assume unscaled integer values
   static const int GM_GAS_TO_CAN = 8;  // 1 / 0.125

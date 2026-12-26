@@ -203,6 +203,19 @@ class TestGmCameraSafety(TestGmCameraSafetyBase):
       self.assertEqual(enabled, self._tx(self._button_msg(Buttons.CANCEL)))
 
 
+class TestGmCameraIntSafety(TestGmCameraSafety):
+  DRIVER_TORQUE_ALLOWANCE = 150
+  DRIVER_TORQUE_FACTOR = 3
+
+  def setUp(self):
+    self.packer = CANPackerSafety("gm_global_a_powertrain_generated")
+    self.packer_chassis = CANPackerSafety("gm_global_a_chassis")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.gm,
+                                 GMSafetyFlags.HW_CAM_INT | GMSafetyFlags.HW_CAM_INT_SOFT | self.EXTRA_SAFETY_PARAM)
+    self.safety.init_tests()
+
+
 class TestGmCameraEVSafety(TestGmCameraSafety, TestGmEVSafetyBase):
   pass
 

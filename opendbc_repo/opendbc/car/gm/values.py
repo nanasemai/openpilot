@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntFlag
 
 from opendbc.car import Bus, PlatformConfig, DbcDict, Platforms, CarSpecs
-from opendbc.car.structs import CarParams
+from opendbc.car.structs import CarParams, CarState
 from opendbc.car.docs_definitions import CarDocs, CarFootnote, CarHarness, CarParts, Column, SupportType
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
 
@@ -22,6 +22,14 @@ class CarControllerParams:
   STEER_DRIVER_FACTOR = 100
   NEAR_STOP_BRAKE_PHASE = 0.5  # m/s
 
+  # ATS CAM_INT uses the softer collaborative-steering curve validated on C2.
+  # Five values here must match GM_CAM_INT_STEERING_LIMITS in gm.h.
+  CAM_INT_STEER_MAX = 300
+  CAM_INT_STEER_DELTA_UP = 10
+  CAM_INT_STEER_DELTA_DOWN = 15
+  CAM_INT_STEER_DRIVER_ALLOWANCE = 150
+  CAM_INT_STEER_DRIVER_MULTIPLIER = 3
+
   # Heartbeat for dash "Service Adaptive Cruise" and "Service Front Camera"
   ADAS_KEEPALIVE_STEP = 100
   CAMERA_KEEPALIVE_STEP = 100
@@ -35,6 +43,13 @@ class CarControllerParams:
   ACCEL_MIN = -4.  # m/s^2
 
   def __init__(self, CP):
+    if CP.carFingerprint in CAM_INT_SOFT_LIMIT_CAR:
+      self.STEER_MAX = self.CAM_INT_STEER_MAX
+      self.STEER_DELTA_UP = self.CAM_INT_STEER_DELTA_UP
+      self.STEER_DELTA_DOWN = self.CAM_INT_STEER_DELTA_DOWN
+      self.STEER_DRIVER_ALLOWANCE = self.CAM_INT_STEER_DRIVER_ALLOWANCE
+      self.STEER_DRIVER_MULTIPLIER = self.CAM_INT_STEER_DRIVER_MULTIPLIER
+
     # Gas/brake lookups
     self.MAX_BRAKE = 400  # ~ -4.0 m/s^2 with regen
 
@@ -67,6 +82,7 @@ class GMSafetyFlags(IntFlag):
   EV = 4
   HW_CAM_INT = 8  # Camera integration with radar retention (ASCM interception harness)
   HW_CAM_INT_LONG = 16  # Camera integration with radar retention + OP longitudinal control
+  HW_CAM_INT_SOFT = 32  # ATS CAM_INT collaborative-steering limits
 
 
 class Footnote(Enum):
@@ -362,8 +378,80 @@ SDGM_CAR = {CAR.CADILLAC_XT4, CAR.CHEVROLET_VOLT_2019, CAR.CHEVROLET_TRAVERSE}
 
 # Camera integration vehicles with radar retention (ASCM interception harness)
 # 摄像头集成但保留雷达的车型（使用ASCM拦截线束）
-CAMERA_INT_CAR = {CAR.CADILLAC_CT5}
+CAMERA_INT_CAR = {CAR.CADILLAC_CT5, CAR.CADILLAC_ATS}
+
+# ATS is the only CAM_INT platform using the C2 collaborative-steering stack
+# and steering-limiter curve. CT5 keeps its existing C3 behavior for now.
+CAM_INT_SOFT_LIMIT_CAR = {CAR.CADILLAC_ATS}
+
+
+@dataclass(frozen=True)
+class CAMIntLateralProfile:
+  min_steer_speed_kph: int
+  abnormal_angle_deg: int
+  steer_actuator_delay: float
+  steering_angle_deadzone_deg: float
+  driver_override_release_deg: int = 90
+  driver_override_release_frames: int = 30
+  driver_override_release_torque_nm: float = 3.0
+
+
+CAM_INT_ATS_PROFILE = CAMIntLateralProfile(
+  min_steer_speed_kph=10,
+  abnormal_angle_deg=300,
+  steer_actuator_delay=0.20,
+  steering_angle_deadzone_deg=0.0,
+)
+
+CAM_INT_LATERAL_PROFILES = {
+  CAR.CADILLAC_ATS: CAM_INT_ATS_PROFILE,
+}
 
 STEER_THRESHOLD = 1.0
+CAM_INT_STEER_THRESHOLD = 1.5
+
+
+def get_gm_steer_threshold(car_fingerprint) -> float:
+  return CAM_INT_STEER_THRESHOLD if car_fingerprint in CAM_INT_SOFT_LIMIT_CAR else STEER_THRESHOLD
+
+
+def is_gm_cam_int_control_active(car_fingerprint, requested_active: bool, engine_running: bool, gear_shifter,
+                                 system_power_mode: int = 2, can_valid: bool = True) -> bool:
+  """Gate active CAM_INT requests on vehicle power, gear and CAN health."""
+  if car_fingerprint not in CAMERA_INT_CAR:
+    return requested_active
+  power_on = system_power_mode in (2, 3)  # 2=Run, 3=Crank
+  gear_known = gear_shifter not in (CarState.GearShifter.unknown, CarState.GearShifter.park)
+  return bool(requested_active and engine_running and power_on and gear_known and can_valid)
+
+
+def get_gm_cam_int_next_counter(current_counter: int, last_confirmed_counter: int | None,
+                                loopback_updated: bool, loopback_counter: int) -> tuple[int, int | None]:
+  """Advance the rolling counter only from a monotonic Panda loopback."""
+  if not loopback_updated:
+    return current_counter, last_confirmed_counter
+
+  confirmed = int(loopback_counter)
+  if last_confirmed_counter is None:
+    return (confirmed + 1) % 4, confirmed
+
+  delta = (confirmed - last_confirmed_counter) % 4
+  if delta in (1, 2):
+    return (confirmed + 1) % 4, confirmed
+  return current_counter, last_confirmed_counter
+
+
+CAM_INT_LOOPBACK_WAIT_MS = 45
+
+
+def should_wait_for_gm_cam_int_loopback(waiting_loopback: bool, elapsed_ms: float | None,
+                                        timeout_ms: int = CAM_INT_LOOPBACK_WAIT_MS) -> bool:
+  return bool(waiting_loopback and elapsed_ms is not None and elapsed_ms < timeout_ms)
+
+
+def get_gm_cam_int_steer_step(controls_active: bool, last_steer_req: bool,
+                              active_step: int, inactive_step: int) -> int:
+  """Send one active-rate safe-off frame before dropping back to 10 Hz."""
+  return active_step if (controls_active or last_steer_req) else inactive_step
 
 DBC = CAR.create_dbc_map()

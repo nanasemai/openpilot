@@ -200,6 +200,29 @@
     ],
     "package": "Driver Confidence Package 2"
   },
+  "Cadillac ATS Premium Performance 2018": {
+    "platform": "CADILLAC_ATS",
+    "make": "Cadillac",
+    "brand": "gm",
+    "model": "ATS Premium Performance",
+    "year": [
+      "2018"
+    ],
+    "package": "Adaptive Cruise Control (ACC)"
+  },
+  "Cadillac CT5 2020-23": {
+    "platform": "CADILLAC_CT5",
+    "make": "Cadillac",
+    "brand": "gm",
+    "model": "CT5",
+    "year": [
+      "2020",
+      "2021",
+      "2022",
+      "2023"
+    ],
+    "package": "Driver Assist Package"
+  },
   "Cadillac Escalade 2017": {
     "platform": "CADILLAC_ESCALADE",
     "make": "Cadillac",

@@ -1,9 +1,12 @@
 import copy
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.gm.values import DBC, AccState, CruiseButtons, STEER_THRESHOLD, SDGM_CAR, ALT_ACCS
+from opendbc.car.gm.values import (
+  ALT_ACCS, CAM_INT_SOFT_LIMIT_CAR, DBC, AccState, CruiseButtons, SDGM_CAR, get_gm_steer_threshold,
+)
 
 from opendbc.sunnypilot.car.gm.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.gm.values_ext import GMFlagsSP
@@ -29,9 +32,15 @@ class CarState(CarStateBase, CarStateExt):
 
     self.loopback_lka_steering_cmd_updated = False
     self.loopback_lka_steering_cmd_ts_nanos = 0
+    self.loopback_lka_steering_cmd_counter = 0
     self.pt_lka_steering_cmd_counter = 0
+    self.pt_lka_steering_cmd_ts_nanos = 0
+    self.pt_lka_steering_cmd_frames = 0
     self.cam_lka_steering_cmd_counter = 0
     self.buttons_counter = 0
+    self.steer_threshold = get_gm_steer_threshold(CP.carFingerprint)
+    self.system_power_mode = 0
+    self.engine_rpm = 0.0
 
     self.distance_button = 0
 
@@ -63,8 +72,13 @@ class CarState(CarStateBase, CarStateExt):
     self.loopback_lka_steering_cmd_updated = len(loopback_cp.vl_all["ASCMLKASteeringCmd"]["RollingCounter"]) > 0
     if self.loopback_lka_steering_cmd_updated:
       self.loopback_lka_steering_cmd_ts_nanos = loopback_cp.ts_nanos["ASCMLKASteeringCmd"]["RollingCounter"]
+      self.loopback_lka_steering_cmd_counter = loopback_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
     if self.CP.networkLocation == NetworkLocation.fwdCamera:
-      self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
+      pt_lka_values = pt_cp.vl_all["ASCMLKASteeringCmd"]["RollingCounter"]
+      if len(pt_lka_values) > 0:
+        self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
+        self.pt_lka_steering_cmd_ts_nanos = pt_cp.ts_nanos["ASCMLKASteeringCmd"]["RollingCounter"]
+        self.pt_lka_steering_cmd_frames += len(pt_lka_values)
       self.cam_lka_steering_cmd_counter = cam_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
 
     # This is to avoid a fault where you engage while still moving backwards after shifting to D.
@@ -96,6 +110,9 @@ class CarState(CarStateBase, CarStateExt):
       # https://static.nhtsa.gov/odi/tsbs/2017/MC-10137629-9999.pdf
       ret.brakePressed = pt_cp.vl["ECMAcceleratorPos"]["BrakePedalPos"] >= 8
 
+    self.engine_rpm = pt_cp.vl["ECMEngineStatus"]["EngineRPM"]
+    self.system_power_mode = pt_cp.vl["BCMGeneralPlatformStatus"]["SystemPowerMode"]
+
     # Regen braking is braking
     if self.CP.transmissionType == TransmissionType.direct:
       ret.regenBraking = pt_cp.vl["EBCMRegenPaddle"]["RegenPaddle"] != 0
@@ -106,12 +123,21 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringRateDeg = pt_cp.vl["PSCMSteeringAngle"]["SteeringWheelRate"]
     ret.steeringTorque = pt_cp.vl["PSCMStatus"]["LKADriverAppldTrq"]
     ret.steeringTorqueEps = pt_cp.vl["PSCMStatus"]["LKATorqueDelivered"]
-    ret.steeringPressed = abs(ret.steeringTorque) > STEER_THRESHOLD
+    ret.steeringPressed = abs(ret.steeringTorque) > self.steer_threshold
 
     # 0 inactive, 1 active, 2 temporarily limited, 3 failed
     self.lkas_status = pt_cp.vl["PSCMStatus"]["LKATorqueDeliveredStatus"]
     ret.steerFaultTemporary = self.lkas_status == 2
     ret.steerFaultPermanent = self.lkas_status == 3
+
+    if self.lkas_status != getattr(self, "_prev_lkas_status", -1):
+      if ret.steerFaultPermanent:
+        carlog.error(f"GM EPS Fault: State changed to {self.lkas_status} (Permanent - Failed)")
+      elif ret.steerFaultTemporary:
+        carlog.warning(f"GM EPS Fault: State changed to {self.lkas_status} (Temporary - Limited)")
+      elif self.lkas_status in (4, 5, 6, 7):
+        carlog.info(f"GM EPS LKAS status: State changed to {self.lkas_status} (vEgo={ret.vEgo * 3.6:.1f}km/h, EPS={ret.steeringTorqueEps:.2f}Nm)")
+      self._prev_lkas_status = self.lkas_status
 
     # 1 - open, 0 - closed
     ret.doorOpen = (pt_cp.vl["BCMDoorBeltStatus"]["FrontLeftDoor"] == 1 or
@@ -137,7 +163,7 @@ class CarState(CarStateBase, CarStateExt):
         ret.cruiseState.speed = cam_cp.vl["ASCMActiveCruiseControlStatus"]["ACCSpeedSetpoint"] * CV.KPH_TO_MS
         # This FCW signal only works for SDGM cars. CAM cars send FCW on GMLAN but this bit is always 0 for them
         ret.stockFcw = cam_cp.vl["ASCMActiveCruiseControlStatus"]["FCWAlert"] != 0
-        if self.CP.pcmCruise:
+        if self.CP.pcmCruise and self.CP.carFingerprint not in CAM_INT_SOFT_LIMIT_CAR:
           # openpilot controls nonAdaptive when not pcmCruise
           ret.cruiseState.nonAdaptive = cam_cp.vl["ASCMActiveCruiseControlStatus"]["ACCCruiseState"] not in (2, 3)
       else:

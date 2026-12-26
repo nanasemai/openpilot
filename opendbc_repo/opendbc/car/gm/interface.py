@@ -7,7 +7,10 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.gm.carcontroller import CarController
 from opendbc.car.gm.carstate import CarState
 from opendbc.car.gm.radar_interface import RadarInterface, RADAR_HEADER_MSG, CAMERA_DATA_HEADER_MSG
-from opendbc.car.gm.values import CAR, CarControllerParams, EV_CAR, CAMERA_ACC_CAR, SDGM_CAR, ALT_ACCS, CAMERA_INT_CAR, CanBus, GMSafetyFlags
+from opendbc.car.gm.values import (
+  ALT_ACCS, CAM_INT_LATERAL_PROFILES, CAM_INT_SOFT_LIMIT_CAR, CAMERA_ACC_CAR, CAMERA_INT_CAR, CAR,
+  CanBus, CarControllerParams, EV_CAR, GMSafetyFlags, SDGM_CAR,
+)
 from opendbc.car.interfaces import CarInterfaceBase, TorqueFromLateralAccelCallbackType, LateralAccelFromTorqueCallbackType
 
 from opendbc.sunnypilot.car.gm.interface_ext import CarInterfaceExt
@@ -141,23 +144,28 @@ class CarInterface(CarInterfaceBase, CarInterfaceExt):
     elif candidate in CAMERA_INT_CAR:
       # Camera integration mode with radar retention (ASCM interception harness)
       # 摄像头集成模式，保留雷达（ASCM拦截线束）
+      c2_ats_cam_int = candidate in CAM_INT_SOFT_LIMIT_CAR
       ret.networkLocation = NetworkLocation.fwdCamera
       ret.radarUnavailable = False  # 保留雷达
-      ret.alphaLongitudinalAvailable = True  # 允许切换到OP纵向控制
+      ret.alphaLongitudinalAvailable = not c2_ats_cam_int
       ret.pcmCruise = True  # 默认使用原车纵向控制
       ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.HW_CAM_INT.value  # 使用专用标志
+      if c2_ats_cam_int:
+        ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.HW_CAM_INT_SOFT.value
       ret.minEnableSpeed = 5 * CV.KPH_TO_MS  # 5 km/h
       ret.minSteerSpeed = 10 * CV.KPH_TO_MS  # 10 km/h
       ret.openpilotLongitudinalControl = False
 
       # Longitudinal tuning for stock PCM
+      ret.longitudinalTuning.kpBP = [5., 35.]
+      ret.longitudinalTuning.kiBP = [0.]
       ret.longitudinalTuning.kpV = [2.0, 1.5]
       ret.longitudinalTuning.kiV = [0.72]
       ret.stoppingDecelRate = 2.0
       ret.vEgoStopping = 0.25
       ret.vEgoStarting = 0.25
 
-      if alpha_long:
+      if alpha_long and ret.alphaLongitudinalAvailable:
         # Switch to openpilot longitudinal control
         # 切换到openpilot纵向控制
         ret.pcmCruise = False
@@ -165,6 +173,7 @@ class CarInterface(CarInterfaceBase, CarInterfaceExt):
         ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.HW_CAM_INT_LONG.value
 
         # Longitudinal tuning for openpilot control
+        ret.longitudinalTuning.kiBP = [5., 35.]
         ret.longitudinalTuning.kiV = [2.0, 1.5]
 
     else:  # ASCM, OBD-II harness
@@ -206,6 +215,9 @@ class CarInterface(CarInterfaceBase, CarInterfaceExt):
     elif candidate == CAR.GMC_ACADIA:
       ret.minEnableSpeed = -1.  # engage speed is decided by pcm
       ret.steerActuatorDelay = 0.2
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+
+    elif candidate == CAR.CADILLAC_ATS:
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate == CAR.BUICK_LACROSSE:
@@ -262,6 +274,12 @@ class CarInterface(CarInterfaceBase, CarInterfaceExt):
       ret.steerActuatorDelay = 0.5
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
       ret.dashcamOnly = True  # Needs steerRatio, tireStiffness, and lat accel factor tuning
+
+    cam_int_profile = CAM_INT_LATERAL_PROFILES.get(candidate)
+    if cam_int_profile is not None:
+      ret.minSteerSpeed = cam_int_profile.min_steer_speed_kph * CV.KPH_TO_MS
+      ret.steerActuatorDelay = cam_int_profile.steer_actuator_delay
+      ret.lateralTuning.torque.steeringAngleDeadzoneDeg = cam_int_profile.steering_angle_deadzone_deg
 
     return ret
 

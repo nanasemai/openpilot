@@ -244,6 +244,7 @@ bool longitudinal_transmission_rpm_checks(int desired_transmission_rpm, const Lo
 bool longitudinal_brake_checks(int desired_brake, const LongitudinalLimits limits);
 bool longitudinal_interceptor_checks(const CANPacket_t *msg);  // gas interceptor
 void pcm_cruise_check(bool cruise_engaged);
+void enter_controls(void);
 void speed_mismatch_check(const float speed_2);
 
 void safety_tick(const safety_config *safety_config);
